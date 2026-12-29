@@ -13,20 +13,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import traceback
 from typing import Any
 
 # 留空（MAIBOT_SDK_PATH=""）可让测试跑在当前解释器的 site-packages 版本上，
 # 用于验证部署环境自带的 SDK（如 MaiBotOneKeyDesktop 的 2.8.0）是否兼容
-SDK_PATH = os.environ.get("MAIBOT_SDK_PATH", r"D:\MaiBot\plugin\maibot-plugin-sdk-2.13.0")
-PLUGIN_ROOT = r"D:\workdoc\plugin"
+SDK_PATH = os.environ.get("MAIBOT_SDK_PATH", r"D:\MaiBot\plugin\maibot-plugin-sdk-2.24.0")
+PLUGIN_ROOT = os.environ.get("MAI_REPEATER_PLUGIN_ROOT", r"D:\workdoc\plugin")
 
 for p in (SDK_PATH, PLUGIN_ROOT):
     if p and p not in sys.path:
@@ -68,6 +70,10 @@ class FakeSend:
         self.sent.append({"emoji": emoji_data, "stream_id": stream_id})
         return self.result
 
+    async def image(self, image_data: str, stream_id: str, **kwargs: Any) -> Any:
+        self.sent.append({"image": image_data, "stream_id": stream_id})
+        return self.result
+
     async def custom(self, custom_type: str, data: Any, stream_id: str, **kwargs: Any) -> Any:
         self.sent.append({"custom_type": custom_type, "data": data, "stream_id": stream_id})
         return self.custom_result
@@ -105,16 +111,22 @@ class FakeCtx:
         send: FakeSend | None = None,
         config: FakeConfig | None = None,
         component: FakeComponent | None = None,
+        data_dir: Any = None,
     ) -> None:
+        import types
+
         self.logger = FakeLogger()
         self.send = send or FakeSend()
         self.config = config or FakeConfig()
         self.component = component or FakeComponent()
+        if data_dir is not None:
+            self.paths = types.SimpleNamespace(data_dir=data_dir)
 
 
 def make_plugin(
     overrides: dict[str, Any] | None = None,
     bot_config: dict[str, Any] | None = None,
+    data_dir: Any = None,
 ) -> tuple[Any, FakeCtx]:
     from Mai_repeater.config import RepeaterSettings
     from Mai_repeater.plugin import RepeaterPlugin
@@ -122,6 +134,7 @@ def make_plugin(
     cfg_data: dict[str, Any] = {
         "plugin": {"enabled": True},
         "repeat": {
+            "enabled": True,
             "min_count": 3,
             "min_senders": 3,
             "window_seconds": 120.0,
@@ -145,6 +158,15 @@ def make_plugin(
         },
         "sticker": {"enabled": True},
         "qq_face": {"enabled": True, "send_native": True},
+        "cunzhi": {
+            "enabled": False,  # 旧用例默认关寸止，避免互相干扰；寸止用例显式开启
+            "threshold": 3,
+            "mode": "text",
+            "text": "你想加一吗？",
+            "image": "",
+            "window_seconds": 60.0,
+            "cooldown_seconds": 60.0,
+        },
         "debug": {"dump_message_structure": False, "verbose_log": False},
     }
     if overrides:
@@ -152,7 +174,7 @@ def make_plugin(
             cfg_data.setdefault(section, {}).update(values)
 
     plugin = RepeaterPlugin()
-    ctx = FakeCtx(config=FakeConfig(bot_config))
+    ctx = FakeCtx(config=FakeConfig(bot_config), data_dir=data_dir)
     plugin._set_context(ctx)
     plugin._plugin_config_instance = RepeaterSettings(**cfg_data)
     return plugin, ctx
@@ -698,6 +720,172 @@ async def case_sticker_gates() -> None:
     check("s54" not in p._pending_note, "发送失败不向 planner 注入提示")
 
 
+async def case_sticker_new_host_payload() -> None:
+    """模拟主程序 1.5+：after_process 不带图片二进制，字节由 before_process 预存。
+
+    真实载荷特征（已对照 1.5.0 主程序源码核实）：
+    - before_process：raw_message 为裸列表，emoji 组件含 hash + binary_data_base64
+    - after_process：序列化时 include_binary_data=False，emoji 组件只有 type/data/hash
+    """
+    p, ctx = make_plugin()
+    for uid in ("u1", "u2", "u3"):
+        await p.on_message_before(
+            message={
+                "message_info": {"user_info": {"user_id": uid}, "chat_id": "s70"},
+                "raw_message": [
+                    {"type": "emoji", "data": "", "hash": "hashNew", "binary_data_base64": "ORIGIN=="}
+                ],
+            }
+        )
+        await p.on_message(
+            message={
+                "message_info": {"user_info": {"user_id": uid}, "chat_id": "s70"},
+                "processed_plain_text": "[表情包: 猫]",
+                "raw_message": [{"type": "emoji", "data": "[表情包: 猫]", "hash": "hashNew"}],
+            }
+        )
+        await asyncio.sleep(0.02)
+
+    emoji_sends = [s for s in ctx.send.sent if "emoji" in s]
+    check(len(emoji_sends) == 1, "新主程序（after_process 无 base64）下表情包仍能复读")
+    check(emoji_sends and emoji_sends[0]["emoji"] == "ORIGIN==", "回发的图来自 before_process 预存缓存")
+
+    # 缓存未命中 + after_process 无 base64 → 跳过（不误发）
+    p2, ctx2 = make_plugin()
+    for uid in ("u1", "u2", "u3"):
+        await p2.on_message(
+            message={
+                "message_info": {"user_info": {"user_id": uid}, "chat_id": "s71"},
+                "processed_plain_text": "[表情包: 猫]",
+                "raw_message": [{"type": "emoji", "data": "[表情包: 猫]", "hash": "hashMissing"}],
+            }
+        )
+        await asyncio.sleep(0.02)
+    check(
+        len([s for s in ctx2.send.sent if "emoji" in s]) == 0,
+        "缓存未命中且 after_process 无 base64 时不误发",
+    )
+
+    # 关闭表情包复读时 before_process 不缓存
+    p3, ctx3 = make_plugin({"sticker": {"enabled": False}})
+    await p3.on_message_before(
+        message={
+            "message_info": {"user_info": {"user_id": "u1"}, "chat_id": "s72"},
+            "raw_message": [{"type": "emoji", "data": "", "hash": "hashOff", "binary_data_base64": "X"}],
+        }
+    )
+    check("hashOff" not in p3._sticker_cache, "表情包功能关闭时 before_process 不做图片缓存")
+
+
+async def case_cunzhi() -> None:
+    """复读寸止：超阈值打断、寸止优先于复读、文字/图片模式、数据目录图片。"""
+
+    def text_sent(ctx: FakeCtx) -> list[str]:
+        return [s["text"] for s in ctx.send.sent if "text" in s]
+
+    # 1. 文字模式 + 寸止优先（即使普通复读开着，超阈值也打断而不是跟读）
+    p, ctx = make_plugin({"cunzhi": {"enabled": True, "threshold": 3}})
+    for i, uid in enumerate(("u1", "u2", "u3")):
+        await feed(p, "cz1", uid, "加一")
+    check(text_sent(ctx) == ["加一"], "前 3 条时普通复读先跟读一次")
+    await feed(p, "cz1", "u4", "加一")
+    check(text_sent(ctx) == ["加一", "你想加一吗？"], "第 4 条（>3）触发寸止，不再跟读第 4 次")
+    for uid in ("u5", "u6"):
+        await feed(p, "cz1", uid, "加一")
+    check(text_sent(ctx) == ["加一", "你想加一吗？"], "寸止冷却期内刷屏被抑制（不发寸止也不复读）")
+
+    # 2. 阈值严格大于语义（threshold=1 → 第 2 条触发）
+    p, ctx = make_plugin({"cunzhi": {"enabled": True, "threshold": 1}})
+    await feed(p, "cz2", "u1", "单人也寸止")
+    check(text_sent(ctx) == [], "第 1 条不触发（不超过阈值 1）")
+    await feed(p, "cz2", "u2", "单人也寸止")
+    check(text_sent(ctx) == ["你想加一吗？"], "第 2 条（>1）立即寸止，不要求不同人数")
+
+    # 3. 寸止关闭 → 只走普通复读
+    p, ctx = make_plugin({"cunzhi": {"enabled": False}})
+    for i in range(6):
+        await feed(p, "cz3", f"u{i}", "普通复读")
+    check(text_sent(ctx) == ["普通复读"], "寸止关闭时只正常复读一次，不出现寸止台词")
+
+    # 4. 自定义台词
+    p, ctx = make_plugin({"cunzhi": {"enabled": True, "threshold": 1, "text": "别刷了"}})
+    await feed(p, "cz4", "u1", "刷屏")
+    await feed(p, "cz4", "u2", "刷屏")
+    check(text_sent(ctx)[-1] == "别刷了", "发送用户设定的自定义台词")
+
+    # 5. 图片模式（默认内置图）且寸止优先于表情包复读
+    p, ctx = make_plugin({"cunzhi": {"enabled": True, "threshold": 2, "mode": "image"}})
+    for uid in ("u1", "u2"):
+        await feed_emoji(p, "cz5", uid, "sameHash")
+    check(len([s for s in ctx.send.sent if "emoji" in s]) == 0, "2 条表情包未达复读阈值且未达寸止阈值")
+    await feed_emoji(p, "cz5", "u3", "sameHash")
+    img_sends = [s for s in ctx.send.sent if "image" in s]
+    check(len(img_sends) == 1, "第 3 条表情包（>2）触发寸止图片，不再走 emoji 跟读")
+    check(len([s for s in ctx.send.sent if "emoji" in s]) == 0, "寸止图片模式下不发 emoji 复读")
+    builtin_bytes = p._builtin_cunzhi_image().read_bytes()
+    check(bool(img_sends) and img_sends[0]["image"] == base64.b64encode(builtin_bytes).decode("ascii"), "发送的是内置默认图（与包内图片一致）")
+
+    # 6. 数据目录初始化：on_load 自动释放默认图 + 支持相对路径自定义图片
+    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="cunzhi_test_"))
+    p, ctx = make_plugin(
+        {"cunzhi": {"enabled": True, "threshold": 0, "mode": "image", "image": "custom.jpg"}},
+        data_dir=tmpdir,
+    )
+    await p.on_load()
+    check((tmpdir / "cunzhi_default.jpg").is_file(), "on_load 自动把默认图复制到插件数据目录")
+    custom_bytes = b"\xff\xd8\xffcustom-image-bytes"
+    (tmpdir / "custom.jpg").write_bytes(custom_bytes)
+    await feed(p, "cz6", "u1", "测试图片")
+    img_sends = [s for s in ctx.send.sent if "image" in s]
+    check(len(img_sends) == 1 and base64.b64decode(img_sends[0]["image"]) == custom_bytes, "image 填相对路径时读取数据目录内的指定图片")
+
+    # 7. 默认图替换即生效（image 留空时优先用数据目录里的图）
+    p, ctx = make_plugin(
+        {"cunzhi": {"enabled": True, "threshold": 0, "mode": "image", "image": ""}},
+        data_dir=tmpdir,
+    )
+    replaced = b"\xff\xd8\xffreplaced-by-user"
+    (tmpdir / "cunzhi_default.jpg").write_bytes(replaced)
+    await feed(p, "cz7", "u1", "换图测试")
+    img_sends = [s for s in ctx.send.sent if "image" in s]
+    check(len(img_sends) == 1 and base64.b64decode(img_sends[0]["image"]) == replaced, "image 留空时优先用数据目录默认图（替换文件即换图）")
+
+    # 8. 图片不存在时不降级发文字
+    p, ctx = make_plugin({"cunzhi": {"enabled": True, "threshold": 0, "mode": "image", "image": "missing_12345.png"}})
+    await feed(p, "cz8", "u1", "不存在的图")
+    check(len(ctx.send.sent) == 0, "寸止图片不存在时不发送（也不退化为文字）")
+
+
+    # 9. 只寸止不复读（repeat.enabled=False, cunzhi.enabled=True）
+    p, ctx = make_plugin({"repeat": {"enabled": False}, "cunzhi": {"enabled": True, "threshold": 3}})
+    for uid in ("u1", "u2", "u3"):
+        await feed(p, "cz9", uid, "纯寸止测试")
+    check(text_sent(ctx) == [], "只寸止模式：前 3 条一条都不发（不做普通复读）")
+    await feed(p, "cz9", "u4", "纯寸止测试")
+    check(text_sent(ctx) == ["你想加一吗？"], "只寸止模式：第 4 条超阈值只发寸止")
+
+    # 10. 只寸止模式对表情包同样抑制跟读
+    p, ctx = make_plugin({"repeat": {"enabled": False}, "cunzhi": {"enabled": True, "threshold": 2}})
+    for uid in ("u1", "u2"):
+        await feed_emoji(p, "cz10", uid, "stHash")
+    check(len(ctx.send.sent) == 0, "只寸止模式：表情包在阈值内也不跟发 emoji")
+    await feed_emoji(p, "cz10", "u3", "stHash")
+    check(text_sent(ctx) == ["你想加一吗？"], "只寸止模式：表情包超阈值触发寸止台词")
+    check(len([s for s in ctx.send.sent if "emoji" in s]) == 0, "只寸止模式：全程不发 emoji 复读")
+
+    # 11. 两个开关都关闭 → 完全静默
+    p, ctx = make_plugin({"repeat": {"enabled": False}, "cunzhi": {"enabled": False}})
+    for i in range(6):
+        await feed(p, "cz11", f"u{i}", "无人理会")
+    check(len(ctx.send.sent) == 0, "普通复读和寸止都关闭时完全静默")
+
+    # 12. 只开普通复读、关闭寸止 → 只正常复读
+    p, ctx = make_plugin({"repeat": {"enabled": True}, "cunzhi": {"enabled": False}})
+    for i in range(5):
+        await feed(p, "cz12", f"u{i}", "只复读")
+    check(text_sent(ctx) == ["只复读"], "只开普通复读时按原有规则跟读")
+
+
 async def case_face_repeat() -> None:
     """QQ原生表情复读：映射表反查 + send.custom(face) + 失败降级 + 开关。"""
     from Mai_repeater.qq_face_data import QQ_FACE_IDS_BY_NAME
@@ -801,6 +989,8 @@ async def main_async() -> None:
     await case_self_and_name_filter()
     await case_sticker_repeat()
     await case_sticker_gates()
+    await case_sticker_new_host_payload()
+    await case_cunzhi()
     await case_face_repeat()
     await case_planner_guard_sticker()
     await case_face_adapter_probe()

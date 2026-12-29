@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from maibot_sdk import Field, PluginConfigBase
 
@@ -52,6 +52,14 @@ class RepeatConfig(PluginConfigBase):
     __ui_label__: ClassVar[str] = "复读触发"
     __ui_order__: ClassVar[int] = 1
 
+    enabled: bool = Field(
+        default=True,
+        description="启用普通复读（关闭后麦麦完全不跟读，可只保留寸止）",
+        json_schema_extra={
+            "label": "启用普通复读",
+            "hint": "普通复读总开关（文字/表情包/QQ表情跟读都受它控制）。关闭后再开启「复读寸止」，即为纯「只寸止不复读」模式。",
+        },
+    )
     min_count: int = Field(
         default=3,
         description="触发复读所需的相同消息条数（含触发那条）",
@@ -162,6 +170,72 @@ class PlannerGuardConfig(PluginConfigBase):
         json_schema_extra={
             "label": "提示有效期（秒）",
             "hint": "复读后只等最近一次 planner 决策：期间命中就注入一次并立即消费；超时说明该复读潮已结束，提示作废不再注入。默认 3 分钟。",
+        },
+    )
+
+
+class CunzhiConfig(PluginConfigBase):
+    """复读寸止（打断过长复读）。"""
+
+    __ui_label__: ClassVar[str] = "复读寸止"
+    __ui_order__: ClassVar[int] = 3
+
+    enabled: bool = Field(
+        default=True,
+        description="开启复读寸止：复读次数超过阈值时打断复读潮",
+        json_schema_extra={
+            "label": "启用复读寸止",
+            "hint": "当同一内容在窗口内出现次数超过阈值时，麦麦不再跟着复读，改为发送设定的打断内容。"
+            "与「普通复读」同时开启时，寸止优先（解决开了复读就没法寸止的冲突）。",
+        },
+    )
+    threshold: int = Field(
+        default=3,
+        description="寸止阈值：同一内容出现次数【大于】该值时触发（默认 3，即第 4 条时触发）",
+        json_schema_extra={
+            "label": "寸止阈值（次）",
+            "hint": "严格大于才触发：默认 3 表示第 1~3 条正常，第 4 条打断。设 0 则第 1 条就打断。",
+        },
+    )
+    mode: Literal["text", "image"] = Field(
+        default="text",
+        description="寸止发送内容类型：text=设定的话，image=指定表情包",
+        json_schema_extra={
+            "label": "寸止方式",
+            "hint": "只能选 text 或 image：text 发送下方「寸止台词」；image 发送「寸止图片路径」指定的图片（作为图片消息发出）。",
+        },
+    )
+    text: str = Field(
+        default="你想加一吗？",
+        description="text 模式下发送的台词",
+        json_schema_extra={
+            "label": "寸止台词",
+            "hint": "mode=text 时原样发送，默认「你想加一吗？」。",
+        },
+    )
+    image: str = Field(
+        default="",
+        description="image 模式下使用的图片路径（支持插件数据目录相对路径或服务器绝对路径，留空用默认图）",
+        json_schema_extra={
+            "label": "寸止图片路径",
+            "hint": "留空 = 默认图（首次运行自动把内置图复制到插件数据目录 cunzhi_default.jpg，可直接替换该文件换图）；"
+            "填文件名/相对路径 = 相对插件数据目录；也可填服务器上的绝对路径。",
+        },
+    )
+    window_seconds: float = Field(
+        default=60.0,
+        description="寸止计数窗口（秒），窗口外的旧消息不计入次数",
+        json_schema_extra={
+            "label": "统计窗口（秒）",
+            "hint": "统计最近 N 秒内同一内容出现了几次，默认 60 秒。",
+        },
+    )
+    cooldown_seconds: float = Field(
+        default=60.0,
+        description="两次寸止之间的最小间隔（秒）；冷却期内刷屏也不会复读",
+        json_schema_extra={
+            "label": "寸止冷却（秒）",
+            "hint": "防止连续打断刷屏。冷却期内超过阈值的复读会被抑制（麦麦不跟着复读）。",
         },
     )
 
@@ -304,6 +378,8 @@ class RepeaterSettings(PluginConfigBase):
 
     plugin: PluginConfig = Field(default_factory=PluginConfig)
     repeat: RepeatConfig = Field(default_factory=RepeatConfig)
+    sticker: StickerConfig = Field(default_factory=StickerConfig)
+    cunzhi: CunzhiConfig = Field(default_factory=CunzhiConfig)
     once: OnceConfig = Field(default_factory=OnceConfig)
     planner_guard: PlannerGuardConfig = Field(default_factory=PlannerGuardConfig)
     filter: FilterConfig = Field(default_factory=FilterConfig)

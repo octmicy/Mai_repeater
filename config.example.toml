@@ -14,6 +14,8 @@ enabled = true
 config_version = "1.1.0"
 
 [repeat]
+# 普通复读总开关（文字/表情包/QQ表情跟读均受它控制）；关闭即为只寸止模式
+enabled = true
 min_count = 3
 min_senders = 3
 window_seconds = 120.0
@@ -58,6 +60,22 @@ enabled = true
 # 发送真实QQ表情（face 消息段）——⚠️ 仅适配 snowluma-adapter：
 # 其他适配器可能发送失败（失败时直接不跟发，不会改发文字）；关闭本项则以 [微笑] 文本形式复读
 send_native = true
+
+[cunzhi]
+# 复读寸止：同一内容在窗口内出现次数【大于】阈值时打断复读潮（寸止优先于普通复读）
+enabled = true
+# 默认 3 → 第 4 条触发（严格大于）
+threshold = 3
+# 只能选择 "text" 或 "image"：text 发送下方台词；image 发送指定图片
+mode = "text"
+# text 模式发送的台词
+text = "你想加一吗？"
+# image 模式使用的图片：留空用默认图（自动释放到插件数据目录 cunzhi_default.jpg，可直接替换换图）；
+# 也可填相对数据目录的文件名/路径，或服务器上的绝对路径
+image = ""
+# 统计窗口（秒）与两次寸止的最小间隔（秒）
+window_seconds = 60.0
+cooldown_seconds = 60.0
 
 [debug]
 dump_message_structure = false

@@ -29,9 +29,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import pathlib
 import random
 import re
+import shutil
 import time
 from collections import deque
 from datetime import datetime
@@ -119,6 +122,9 @@ class RepeaterPlugin(MaiBotPlugin):
         # 机器人自身身份（由 ctx.config 读取，见 _refresh_identity）
         self._self_ids: set[str] = set()
         self._bot_names: list[str] = []
+        # 复读寸止：按会话的滑动窗口 (ts, kind, key) 与冷却截止时间
+        self._cunzhi_window: dict[str, deque] = {}
+        self._cunzhi_cooldown_until: dict[str, float] = {}
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
@@ -142,6 +148,7 @@ class RepeaterPlugin(MaiBotPlugin):
             f"称呼={self._bot_names or '(无)'}"
         )
         await self._probe_face_adapter()
+        self._ensure_default_cunzhi_image()
 
     async def on_unload(self) -> None:
         """卸载插件。"""
@@ -314,6 +321,54 @@ class RepeaterPlugin(MaiBotPlugin):
         self._handle_inbound(stream_id, user_id, kind, key, payload)
         return None
 
+    # ── Hook 0: 预处理前缓存表情包二进制（主程序 1.5+ 的 after_process 不带图片字节） ──
+
+    @HookHandler(
+        "chat.receive.before_process",
+        name="repeater_sticker_cache",
+        description="在 process() 清空二进制前缓存表情包字节，供复读回发（只读旁路）",
+        mode=HookMode.OBSERVE,
+        order=HookOrder.NORMAL,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def on_message_before(self, **kwargs: Any) -> None:
+        """预处理前只读旁路：把纯表情消息的图片字节按 hash 存进内存缓存。
+
+        为什么需要它：主程序 1.5+ 对 after_process 序列化时传了
+        include_binary_data=False，且 process() 会把 binary_data 置空。
+        复读判定仍在 after_process 做（此时文本已处理），图片字节在这里先存。
+        """
+        if not self.config.plugin.enabled or not self.config.sticker.enabled:
+            return None
+
+        msg = kwargs.get("message")
+        if not isinstance(msg, dict):
+            return None
+
+        components = self._component_list(msg)
+        if not (components and len(components) == 1 and isinstance(components[0], dict)):
+            return None
+
+        comp = components[0]
+        ctype = str(comp.get("type") or comp.get("format_name") or "").strip().lower()
+        if ctype != "emoji":
+            return None
+
+        binary_hash = str(comp.get("hash") or "").strip()
+        binary_base64 = str(comp.get("binary_data_base64") or "").strip()
+        if binary_hash and binary_base64:
+            self._cache_sticker(binary_hash, binary_base64)
+        return None
+
+    def _lookup_cached_sticker(self, binary_hash: str) -> str:
+        """从缓存读取表情包 base64（命中则刷新时间戳），未命中返回空串。"""
+        entry = self._sticker_cache.get(binary_hash)
+        if not entry:
+            return ""
+        _, b64 = entry
+        self._sticker_cache[binary_hash] = (time.time(), b64)
+        return b64
+
     # ── 消息分类：text / sticker / face ────────────────────────────────
 
     def _classify_message(self, msg: dict[str, Any], text: str) -> tuple[str, str, Any] | None:
@@ -341,16 +396,19 @@ class RepeaterPlugin(MaiBotPlugin):
     def _classify_sticker(self, comp: dict[str, Any]) -> tuple[str, str, Any] | None:
         """纯表情消息 → sticker 复读单元；功能关闭或图片数据缺失时返回 None。
 
-        Hook 载荷中 emoji 组件带 hash（SHA256）与 binary_data_base64（完整图片
-        字节）。超过 emoji.max_emoji_size_mb 未入库等场景拿不到 base64，无法
-        跟发，直接跳过（与旧版"非文本不参与"行为一致）。
+        取图顺序：
+        1. 组件自带 binary_data_base64（旧版主程序 after_process 会附带）；
+        2. `before_process` 预存缓存（新版主程序 after_process 不带二进制时走这里）。
+        都没有才放弃跟发。
         """
         if not self.config.sticker.enabled:
             return None
         binary_hash = str(comp.get("hash") or "").strip()
         binary_base64 = str(comp.get("binary_data_base64") or "").strip()
+        if binary_hash and not binary_base64:
+            binary_base64 = self._lookup_cached_sticker(binary_hash)
         if not binary_hash or not binary_base64:
-            self._vlog("[复读机] 表情包缺少图片数据（hash/base64），无法跟发")
+            self._vlog("[复读机] 表情包缺少图片数据（缓存也未命中），无法跟发")
             return None
         self._cache_sticker(binary_hash, binary_base64)
         # payload 用文本化占位（如「[表情包: 描述]」）仅供展示/planner 提示，发送走缓存
@@ -487,8 +545,135 @@ class RepeaterPlugin(MaiBotPlugin):
                 types.add(str(name).strip().lower())
         return types
 
+    # ── 复读寸止：超过阈值的复读潮直接打断，优先于普通复读 ─────────────
+
+    def _handle_cunzhi(self, stream_id: str, kind: str, key: str) -> bool:
+        """寸止判定。返回 True 表示本次消息由寸止接管（不再走普通复读）。
+
+        规则：
+        - 同一 (kind, key) 在窗口内出现次数 **大于** threshold 时触发（默认 3 → 第 4 条触发）；
+        - 只要超过阈值就**接管**本次消息（即使普通复读开着也不跟读）；
+        - 触发后进入冷却并清空窗口计数，避免冷却结束立即被历史消息连锁触发；
+        - 冷却期内若再次超过阈值，仍然抑制复读，但不再发送寸止消息。
+        """
+        cfg = self.config.cunzhi
+        if not cfg.enabled:
+            return False
+
+        now = time.time()
+        win = self._cunzhi_window.setdefault(stream_id, deque(maxlen=200))
+        win.append((now, kind, key))
+        window_s = max(1.0, float(cfg.window_seconds))
+        while win and now - win[0][0] > window_s:
+            win.popleft()
+
+        threshold = max(0, int(cfg.threshold))
+        count = sum(1 for e in win if e[1] == kind and e[2] == key)
+        if count <= threshold:
+            return False
+
+        if now < self._cunzhi_cooldown_until.get(stream_id, 0.0):
+            self._vlog(f"[复读机] 寸止冷却中，抑制刷屏（{count} 条）但不再发寸止")
+            return True
+
+        self._cunzhi_cooldown_until[stream_id] = now + max(0.0, float(cfg.cooldown_seconds))
+        win.clear()
+        try:
+            asyncio.get_running_loop().create_task(self._do_cunzhi(stream_id))
+        except RuntimeError:
+            self.ctx.logger.warning("[复读机] 无运行中的事件循环，本次寸止未能发送")
+        return True
+
+    async def _do_cunzhi(self, stream_id: str) -> None:
+        """发送寸止内容：mode=text 发台词；mode=image 发指定表情包（图片消息）。"""
+        cfg = self.config.cunzhi
+        mode = str(cfg.mode or "text").strip().lower()
+        try:
+            if mode == "image":
+                img_path = self._resolve_cunzhi_image_path()
+                if img_path is None or not img_path.is_file():
+                    self.ctx.logger.warning(
+                        f"[复读机] 寸止图片不存在: {img_path}，本次不跟发（不退化为文字）"
+                    )
+                    return
+                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                ok = bool(await self.ctx.send.image(b64, stream_id))
+                if ok:
+                    self.ctx.logger.info(
+                        f"[复读机] 寸止已发送（图片 {img_path.name}）| stream={stream_id}"
+                    )
+                else:
+                    self.ctx.logger.warning("[复读机] 寸止图片发送未成功（send.image 返回 False）")
+            else:
+                text = str(cfg.text or "你想加一吗？")
+                ok = bool(await self.ctx.send.text(text=text, stream_id=stream_id))
+                if ok:
+                    self.ctx.logger.info(
+                        f"[复读机] 寸止已发送（台词）：{text} | stream={stream_id}"
+                    )
+                else:
+                    self.ctx.logger.warning("[复读机] 寸止台词发送未成功")
+        except Exception as exc:
+            self.ctx.logger.error(f"[复读机] 寸止发送异常: {exc}")
+
+    def _data_dir(self) -> pathlib.Path | None:
+        """获取插件数据目录 ctx.paths.data_dir（不可用时返回 None）。"""
+        paths = getattr(self.ctx, "paths", None)
+        d = getattr(paths, "data_dir", None) if paths is not None else None
+        if not d:
+            return None
+        try:
+            return pathlib.Path(str(d))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _builtin_cunzhi_image() -> pathlib.Path:
+        return pathlib.Path(__file__).resolve().parent / "assets" / "cunzhi_default.jpg"
+
+    def _ensure_default_cunzhi_image(self) -> None:
+        """首次运行把内置默认图释放到数据目录，方便用户在服务器上直接替换。"""
+        data_dir = self._data_dir()
+        if data_dir is None:
+            return
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            dst = data_dir / "cunzhi_default.jpg"
+            builtin = self._builtin_cunzhi_image()
+            if not dst.exists() and builtin.exists():
+                shutil.copy2(builtin, dst)
+                self.ctx.logger.info(f"[复读机] 默认寸止图片已释放到数据目录: {dst}")
+        except Exception as exc:
+            self.ctx.logger.warning(f"[复读机] 释放默认寸止图失败（不影响功能）: {exc}")
+
+    def _resolve_cunzhi_image_path(self) -> pathlib.Path | None:
+        """解析寸止图片路径。
+
+        - image 非空：绝对路径直接用；相对路径相对插件数据目录解析；
+        - image 为空：优先用数据目录的 cunzhi_default.jpg（用户可替换），没有再退内置图。
+        """
+        raw = str(self.config.cunzhi.image or "").strip()
+        data_dir = self._data_dir()
+        if raw:
+            p = pathlib.Path(raw).expanduser()
+            if not p.is_absolute() and data_dir is not None:
+                p = data_dir / p
+            return p
+        if data_dir is not None:
+            local_default = data_dir / "cunzhi_default.jpg"
+            if local_default.exists():
+                return local_default
+        return self._builtin_cunzhi_image()
+
     def _handle_inbound(self, stream_id: str, user_id: str, kind: str, key: str, payload: Any) -> None:
-        """记录消息并判定是否触发复读；命中则安排发送任务。"""
+        """记录消息并判定是否触发寸止或复读；命中则安排发送任务。"""
+        # 寸止优先：达到阈值时打断复读潮（即使普通复读开着也不跟读）
+        if self._handle_cunzhi(stream_id, kind, key):
+            return
+        # 普通复读总开关：关闭时不做普通复读（只保留寸止/或全关）
+        if not self.config.repeat.enabled:
+            self._vlog(f"[复读机] 普通复读已关闭，跳过跟读: {self._kind_preview(kind, key)}")
+            return
         if not self._record_and_check(stream_id, user_id, kind, key):
             return
         # 触发即记账（一次记忆 + 冷却），后续同内容消息不会重复触发
